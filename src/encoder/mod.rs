@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io::Write;
 
 use bitvec::field::BitField;
@@ -8,7 +9,9 @@ use serde_json::Value;
 use crate::errors::Result;
 use crate::jsontypes::{RawSection, RawSectionOffset, RawSourceMap};
 use crate::types::{DecodedMap, SourceMap, SourceMapIndex};
-use crate::vlq::encode_vlq;
+use crate::vlq::Vlq;
+
+mod scope;
 
 pub trait Encodable {
     fn as_raw_sourcemap(&self) -> RawSourceMap;
@@ -18,10 +21,6 @@ pub fn encode<M: Encodable, W: Write>(sm: &M, mut w: W) -> Result<()> {
     let ty = sm.as_raw_sourcemap();
     serde_json::to_writer(&mut w, &ty)?;
     Ok(())
-}
-
-pub(crate) fn encode_vlq_diff(out: &mut String, a: u32, b: u32) {
-    encode_vlq(out, i64::from(a) - i64::from(b))
 }
 
 pub(crate) fn encode_rmi(out: &mut Vec<u8>, data: &[u8]) {
@@ -102,6 +101,11 @@ fn serialize_range_mappings(sm: &SourceMap) -> Option<String> {
     Some(String::from_utf8(buf).expect("invalid utf8"))
 }
 
+pub(crate) fn encode_vlq_diff(out: &mut String, x: u32, y: u32) {
+    let vlq = Vlq::from((i64::from(x) - i64::from(y)) as i32);
+    let _ = write!(out, "{vlq}");
+}
+
 fn serialize_mappings(sm: &SourceMap) -> String {
     let mut rv = String::new();
     // dst == minified == generated
@@ -160,6 +164,13 @@ impl Encodable for SourceMap {
                 }
             })
             .collect();
+
+        let scopes = (!self.scopes.is_empty()).then(|| {
+            (0..self.sources.len())
+                .map(|idx| self.scopes.get(&idx).map(scope::encode_scopes))
+                .collect()
+        });
+
         RawSourceMap {
             version: Some(3),
             file: self.get_file().map(|x| Value::String(x.to_string())),
@@ -175,7 +186,7 @@ impl Encodable for SourceMap {
             } else {
                 Some(self.ignore_list.iter().cloned().collect())
             },
-            scopes: None,
+            scopes,
             x_facebook_offsets: None,
             x_metro_module_paths: None,
             x_facebook_sources: None,
