@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -17,10 +16,12 @@ use rustc_hash::FxHashSet;
 
 mod index;
 mod scope;
+mod source;
 mod token;
 
 pub use index::*;
 pub use scope::*;
+pub use source::*;
 pub use token::*;
 
 /// Controls the `SourceMap::rewrite` behavior
@@ -183,37 +184,17 @@ impl<'a> Iterator for TokenIter<'a> {
 
 /// Iterates over all sources in a sourcemap
 pub struct SourceIter<'a> {
-    i: &'a SourceMap,
+    sm: &'a SourceMap,
     next_idx: u32,
 }
 
 impl<'a> Iterator for SourceIter<'a> {
-    type Item = &'a BytesStr;
+    type Item = Source<'a>;
 
-    fn next(&mut self) -> Option<&'a BytesStr> {
-        self.i.get_source(self.next_idx).inspect(|_| {
+    fn next(&mut self) -> Option<Self::Item> {
+        Source::new(self.sm, self.next_idx).inspect(|_| {
             self.next_idx += 1;
         })
-    }
-}
-
-/// Iterates over all source contents in a sourcemap
-pub struct SourceContentsIter<'a> {
-    i: &'a SourceMap,
-    next_idx: u32,
-}
-
-impl<'a> Iterator for SourceContentsIter<'a> {
-    type Item = Option<&'a BytesStr>;
-
-    fn next(&mut self) -> Option<Option<&'a BytesStr>> {
-        if self.next_idx >= self.i.get_source_count() {
-            None
-        } else {
-            let rv = Some(self.i.get_source_contents(self.next_idx));
-            self.next_idx += 1;
-            rv
-        }
     }
 }
 
@@ -244,11 +225,7 @@ pub struct SourceMap {
     pub(crate) tokens: Vec<RawToken>,
     pub(crate) names: Vec<BytesStr>,
     pub(crate) source_root: Option<BytesStr>,
-    pub(crate) sources: Vec<BytesStr>,
-    pub(crate) sources_prefixed: Option<Vec<BytesStr>>,
-    pub(crate) sources_content: Vec<Option<SourceView>>,
-    pub(crate) ignore_list: BTreeSet<u32>,
-    pub(crate) scopes: BTreeMap<usize, OriginalScopes>,
+    pub(crate) sources: Vec<RawSource>,
     pub(crate) ranges: Option<GeneratedRanges>,
     pub(crate) debug_id: Option<DebugId>,
 }
@@ -352,15 +329,12 @@ impl SourceMap {
     /// - `file`: an optional filename of the sourcemap
     /// - `tokens`: a list of raw tokens
     /// - `names`: a vector of names
-    /// - `sources` a vector of source filenames
-    /// - `sources_content` optional source contents
-    /// - `ignore_list` optional list of source indexes for devtools to ignore
-    pub fn new(
+    /// - `sources` a vector of sources (filenames, contents, and scopes)
+    pub(crate) fn new(
         file: Option<BytesStr>,
         mut tokens: Vec<RawToken>,
         names: Vec<BytesStr>,
-        sources: Vec<BytesStr>,
-        sources_content: Option<Vec<Option<BytesStr>>>,
+        sources: Vec<RawSource>,
     ) -> SourceMap {
         tokens.sort_unstable_by_key(|t| (t.dst_line, t.dst_col));
         SourceMap {
@@ -369,14 +343,6 @@ impl SourceMap {
             names,
             source_root: None,
             sources,
-            sources_prefixed: None,
-            sources_content: sources_content
-                .unwrap_or_default()
-                .into_iter()
-                .map(|opt| opt.map(SourceView::new))
-                .collect(),
-            ignore_list: BTreeSet::default(),
-            scopes: BTreeMap::new(),
             ranges: None,
             debug_id: None,
         }
@@ -427,23 +393,19 @@ impl SourceMap {
 
         match self.source_root.as_ref().filter(|rs| !rs.is_empty()) {
             Some(source_root) => {
-                let sources_prefixed = self
-                    .sources
-                    .iter()
-                    .map(|source| Self::prefix_source(source_root, source))
-                    .collect();
-                self.sources_prefixed = Some(sources_prefixed)
+                for source in &mut self.sources {
+                    source.name = source
+                        .original_name
+                        .as_ref()
+                        .map(|name| Self::prefix_source(source_root, name));
+                }
             }
-            None => self.sources_prefixed = None,
+            None => {
+                for source in &mut self.sources {
+                    source.name = source.original_name.clone();
+                }
+            }
         }
-    }
-
-    pub fn add_to_ignore_list(&mut self, src_id: u32) {
-        self.ignore_list.insert(src_id);
-    }
-
-    pub fn ignore_list(&self) -> impl Iterator<Item = &u32> {
-        self.ignore_list.iter()
     }
 
     /// Looks up a token by its index.
@@ -509,62 +471,35 @@ impl SourceMap {
     }
 
     /// Looks up a source for a specific index.
-    pub fn get_source(&self, idx: u32) -> Option<&BytesStr> {
-        let sources = self.sources_prefixed.as_deref().unwrap_or(&self.sources);
-        sources.get(idx as usize)
+    pub fn get_source(&self, idx: u32) -> Option<Source<'_>> {
+        Source::new(self, idx)
     }
 
     /// Sets a new source value for an index.  This cannot add new
     /// sources.
     ///
     /// This panics if a source is set that does not exist.
-    pub fn set_source(&mut self, idx: u32, value: BytesStr) {
-        self.sources[idx as usize] = value.clone();
+    pub fn set_source_name(&mut self, idx: u32, value: BytesStr) {
+        let source = &mut self.sources[idx as usize];
+        source.original_name = Some(value.clone());
 
-        if let Some(sources_prefixed) = self.sources_prefixed.as_mut() {
-            // If sources_prefixed is `Some`, we must have a nonempty `source_root`.
-            sources_prefixed[idx as usize] =
-                Self::prefix_source(self.source_root.as_ref().unwrap(), &value);
-        }
+        source.name = match &self.source_root {
+            Some(source_root) => Some(Self::prefix_source(source_root, &value)),
+            None => source.original_name.clone(),
+        };
     }
 
     /// Iterates over all sources
     pub fn sources(&self) -> SourceIter<'_> {
         SourceIter {
-            i: self,
+            sm: self,
             next_idx: 0,
         }
-    }
-
-    /// Returns the sources content as source view.
-    pub fn get_source_view(&self, idx: u32) -> Option<&SourceView> {
-        self.sources_content
-            .get(idx as usize)
-            .and_then(Option::as_ref)
-    }
-
-    /// Looks up the content for a source.
-    pub fn get_source_contents(&self, idx: u32) -> Option<&BytesStr> {
-        self.sources_content
-            .get(idx as usize)
-            .and_then(Option::as_ref)
-            .map(SourceView::source)
     }
 
     /// Sets source contents for a source.
     pub fn set_source_contents(&mut self, idx: u32, value: Option<BytesStr>) {
-        if self.sources_content.len() != self.sources.len() {
-            self.sources_content.resize(self.sources.len(), None);
-        }
-        self.sources_content[idx as usize] = value.map(SourceView::from_string);
-    }
-
-    /// Iterates over all source contents
-    pub fn source_contents(&self) -> SourceContentsIter<'_> {
-        SourceContentsIter {
-            i: self,
-            next_idx: 0,
-        }
+        self.sources[idx as usize].contents = value.map(SourceView::from_string);
     }
 
     /// Returns an iterator over the names.
@@ -629,16 +564,7 @@ impl SourceMap {
         builder.set_debug_id(self.debug_id);
 
         for token in self.tokens() {
-            let raw = builder.add_token(&token, options.with_names);
-            if raw.src_id != !0
-                && options.with_source_contents
-                && !builder.has_source_contents(raw.src_id)
-            {
-                builder.set_source_contents(
-                    raw.src_id,
-                    self.get_source_contents(token.get_src_id()).cloned(),
-                );
-            }
+            builder.add_token(&token, options.with_names, options.with_source_contents);
         }
 
         #[cfg(any(unix, windows, target_os = "redox"))]
@@ -658,7 +584,11 @@ impl SourceMap {
             }
         }
         if need_common_prefix {
-            if let Some(prefix) = find_common_prefix(self.sources.iter().map(AsRef::as_ref)) {
+            if let Some(prefix) = find_common_prefix(
+                self.sources
+                    .iter()
+                    .flat_map(|source| source.name.as_deref()),
+            ) {
                 prefixes.push(prefix);
             }
         }
@@ -922,26 +852,19 @@ pub fn adjust_mappings_from_multiple(
                            name_id: u32,
                            is_range: bool| {
         let (src_id, name) = if map_idx == 0 {
-            let src = this.get_source(src_id).cloned();
+            let src = this.get_source(src_id);
             (
-                src.map(|src| {
-                    let new_src_id = new_map.add_source(src);
-                    new_map
-                        .set_source_contents(new_src_id, this.get_source_contents(src_id).cloned());
-                    new_src_id
-                }),
+                src.map(|src| new_map.add_source(src.name().cloned(), src.contents().cloned())),
                 this.get_name(name_id).cloned(),
             )
         } else {
             let this = &mut input_maps[(map_idx - 1) as usize];
             let src = this.get_source(src_id).cloned();
+            let contents = src
+                .as_ref()
+                .and_then(|_| this.get_source_contents(src_id).cloned());
             (
-                src.map(|src| {
-                    let new_src_id = new_map.add_source(src);
-                    new_map
-                        .set_source_contents(new_src_id, this.get_source_contents(src_id).cloned());
-                    new_src_id
-                }),
+                src.map(|src| new_map.add_source(Some(src), contents)),
                 this.get_name(name_id).cloned(),
             )
         };
@@ -969,14 +892,18 @@ pub fn adjust_mappings_from_multiple(
 
         if input_range.is_none_or(|input_range| {
             self_range.start >= input_range.end
-                || this.get_source(self_range.value.src_id).is_none_or(|src| {
-                    Some(src) != input_maps[(input_range.map_idx - 1) as usize].file()
-                })
+                || this
+                    .get_source(self_range.value.src_id)
+                    .and_then(|src| src.name())
+                    .is_none_or(|src| {
+                        Some(src) != input_maps[(input_range.map_idx - 1) as usize].file()
+                    })
         }) {
             // No input range matches this range, keep the mapping though if this file isn't covered
             // by any input sourcemap
             if this
                 .get_source(self_range.value.src_id)
+                .and_then(|src| src.name())
                 .is_none_or(|f| !covered_input_files.contains(f))
             {
                 add_mapping(
@@ -1041,8 +968,6 @@ pub fn adjust_mappings_from_multiple(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
-
     use crate::lazy::MaybeRawValue;
 
     use super::{DecodedMap, RewriteOptions, SourceMap};
@@ -1202,10 +1127,6 @@ mod tests {
             names: vec![],
             source_root: None,
             sources: vec![],
-            sources_prefixed: None,
-            sources_content: vec![],
-            ignore_list: BTreeSet::new(),
-            scopes: BTreeMap::new(),
             ranges: None,
             debug_id: None,
         });
@@ -1222,10 +1143,6 @@ mod tests {
                 names: vec![],
                 source_root: None,
                 sources: vec![],
-                sources_prefixed: None,
-                sources_content: vec![],
-                ignore_list: BTreeSet::new(),
-                scopes: BTreeMap::new(),
                 ranges: None,
                 debug_id: Some(DEBUG_ID.parse().expect("valid debug id")),
             })

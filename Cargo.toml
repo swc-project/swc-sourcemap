@@ -36,6 +36,7 @@ bitvec = "1.0.1"
 rustc-hash = "2.1.1"
 bytes-str = { version = "0.2.4", features = ["serde"] }
 fallible-iterator = "0.3.0"
+hashbrown = "0.17.2"
 
 [features]
 ram_bundle = ["scroll"]
